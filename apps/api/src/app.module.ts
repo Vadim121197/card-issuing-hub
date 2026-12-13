@@ -15,8 +15,7 @@ import { sql } from 'drizzle-orm';
 import { LoggerModule } from 'nestjs-pino';
 import IORedis from 'ioredis';
 import { Queue } from 'bullmq';
-import { JOBS, QUEUES, createDb, syncCaseJobId, type Database, type DbHandle } from '@hub/core';
-import { InterlaceClient } from '@hub/interlace-sdk';
+import { JOBS, QUEUES, createDb, createInterlaceClient, syncCaseJobId, type Database, type DbHandle } from '@hub/core';
 import { AuthGuard, AuthService, Public, type AuthedRequest } from './auth/auth';
 import { AllExceptionsFilter, AppError } from './common/errors';
 import type { AppConfig } from './config';
@@ -26,6 +25,7 @@ import { buildOpenApiDocument } from './openapi';
 import { MerchantsController, MerchantsService } from './tenancy/tenancy';
 import { CONFIG, DB, INTERLACE, KYB_QUEUE, RATE_LIMITER, type InterlacePort, type KybQueuePort } from './tokens';
 import { MemoryRateLimiter, RateLimitGuard } from './security/rate-limit';
+import { InterlaceWebhookController } from './webhooks/interlace-webhook';
 import { WalletsController, WalletsService } from './wallets/wallets';
 
 @Controller()
@@ -104,7 +104,13 @@ export class AppModule {
     }
     const interlace: InterlacePort =
       overrides.interlace ??
-      new InterlaceClient({ baseUrl: config.INTERLACE_BASE_URL, accessToken: config.INTERLACE_ACCESS_TOKEN });
+      createInterlaceClient({
+        baseUrl: config.INTERLACE_BASE_URL,
+        db: handle.db,
+        ...(config.INTERLACE_CLIENT_ID && config.INTERLACE_CLIENT_SECRET
+          ? { oauth: { clientId: config.INTERLACE_CLIENT_ID, clientSecret: config.INTERLACE_CLIENT_SECRET } }
+          : { accessToken: config.INTERLACE_ACCESS_TOKEN! }),
+      });
 
     return {
       module: AppModule,
@@ -117,7 +123,7 @@ export class AppModule {
           },
         }),
       ],
-      controllers: [SystemController, MerchantsController, KybController, WalletsController],
+      controllers: [SystemController, MerchantsController, KybController, WalletsController, InterlaceWebhookController],
       providers: [
         { provide: CONFIG, useValue: config },
         { provide: DB, useValue: handle.db },

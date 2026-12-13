@@ -13,7 +13,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
-import { encryptedJson } from './encrypted-json';
+import { encryptedJson, encryptedText } from './encrypted-json';
 
 const id = () => uuid('id').primaryKey().default(sql`gen_random_uuid()`);
 const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull().defaultNow();
@@ -185,4 +185,42 @@ export const idempotencyKeys = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [unique('idempotency_scope_uq').on(t.distributorId, t.key)],
+);
+
+// ---- Interlace integration state ---------------------------------------------------------
+
+/**
+ * The one live Interlace token pair per client id. Interlace invalidates every previous access
+ * token whenever one process refreshes, so all processes must share this row. Encrypted at rest.
+ */
+export const interlaceTokens = pgTable('interlace_tokens', {
+  clientId: text('client_id').primaryKey(),
+  accessToken: encryptedText('access_token').notNull(),
+  refreshToken: encryptedText('refresh_token').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  updatedAt: updatedAt(),
+});
+
+/**
+ * Inbox of verified webhook deliveries. A row is written (and the delivery acknowledged) BEFORE
+ * any processing, so a crash after the 200 cannot lose an event; `(source, event_id)` dedups
+ * Interlace's retries. The payload is encrypted because resources can carry PII.
+ */
+export const webhookEvents = pgTable(
+  'webhook_events',
+  {
+    id: id(),
+    source: text('source').notNull(),
+    eventId: text('event_id').notNull(),
+    eventType: text('event_type').notNull(),
+    resource: encryptedText('resource').notNull(),
+    status: text('status', { enum: ['received', 'processed', 'failed'] })
+      .notNull()
+      .default('received'),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
+    processedAt: timestamp('processed_at', { withTimezone: true }),
+  },
+  (t) => [unique('webhook_events_source_event_uq').on(t.source, t.eventId), index('webhook_events_status_idx').on(t.status)],
 );

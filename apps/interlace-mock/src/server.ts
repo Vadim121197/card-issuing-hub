@@ -10,8 +10,14 @@ import {
 } from '@hub/interlace-sdk';
 
 export interface MockOptions {
-  /** Value expected in `x-access-token`. */
+  /** Value expected in `x-access-token` (static mode). Ignored when `oauth` is set. */
   accessToken: string;
+  /**
+   * Realistic token lifecycle: tokens come from authorize -> access-token, expire after
+   * `accessTtlSec`, and EVERY refresh invalidates the previously issued access token
+   * (as Interlace does). A rejected token is answered with code 401003.
+   */
+  oauth?: { clientId: string; clientSecret: string; accessTtlSec?: number };
   /** How long a KYB case stays PENDING before a decision is returned. */
   kybDecisionDelayMs: number;
   clientId?: string;
@@ -26,6 +32,19 @@ interface KybCase {
   request: SubmitKybRequest;
   submittedAt: number;
 }
+
+export interface MockStats {
+  authorize: number;
+  accessToken: number;
+  refresh: number;
+}
+const statsByApp = new WeakMap<FastifyInstance, MockStats>();
+const stateByApp = new WeakMap<FastifyInstance, { refreshToken: string | null }>();
+export const mockStats = (app: FastifyInstance): MockStats => statsByApp.get(app)!;
+/** Test helper: makes the stored refresh token invalid, so refresh is refused. */
+export const mockRevokeRefreshToken = (app: FastifyInstance): void => {
+  stateByApp.get(app)!.refreshToken = `revoked-${randomUUID()}`;
+};
 
 const ok = (data: unknown) => ({ code: '000000', message: 'success', data });
 const fail = (reply: FastifyReply, status: number, code: string, message: string) =>
@@ -60,6 +79,39 @@ export function buildMockServer(opts: MockOptions): FastifyInstance {
 
   app.get('/health', async () => ({ ok: true }));
 
+  const stats: MockStats = { authorize: 0, accessToken: 0, refresh: 0 };
+  statsByApp.set(app, stats);
+  const mockState: { refreshToken: string | null } = { refreshToken: null };
+  stateByApp.set(app, mockState);
+
+  // oauth mode state
+  const oauth = opts.oauth;
+  const ttlMs = (oauth?.accessTtlSec ?? 3600) * 1000;
+  let issued: { access: string; expiresAt: number } | null = null;
+  const validCodes = new Set<string>();
+  const issueAccess = (): { accessToken: string; expiresIn: number } => {
+    const accessToken = `at-${randomUUID()}`;
+    issued = { access: accessToken, expiresAt: now() + ttlMs };
+    return { accessToken, expiresIn: Math.floor(ttlMs / 1000) };
+  };
+
+  app.get('/open-api/v3/oauth/authorize', async (req, reply) => {
+    stats.authorize++;
+    const q = z.object({ clientId: z.string() }).safeParse(req.query);
+    if (!oauth || !q.success || q.data.clientId !== oauth.clientId) return fail(reply, 401, '401000', 'Invalid client');
+    const code = randomUUID();
+    validCodes.add(code);
+    return ok({ code, timestamp: Math.floor(now() / 1000) });
+  });
+
+  app.post('/open-api/v3/oauth/refresh-token', async (req, reply) => {
+    stats.refresh++;
+    const b = z.object({ clientId: z.string(), refreshToken: z.string() }).safeParse(req.body);
+    if (!oauth || !b.success || b.data.clientId !== oauth.clientId) return fail(reply, 401, '401000', 'Invalid client');
+    if (b.data.refreshToken !== mockState.refreshToken) return fail(reply, 401, '401004', 'Invalid refresh token');
+    return ok({ ...issueAccess(), timestamp: Math.floor(now() / 1000) });
+  });
+
   // ---- auth ------------------------------------------------------------------
   app.post('/open-api/v3/oauth/access-token', async (req, reply) => {
     const parsed = z.object({ clientId: z.string(), code: z.string() }).safeParse(req.body);
@@ -68,18 +120,33 @@ export function buildMockServer(opts: MockOptions): FastifyInstance {
     if (!parsed.success) return fail(reply, 400, '400001', 'Invalid parameter');
     const age = now() / 1000 - ts;
     if (!Number.isFinite(ts) || age > 300 || age < -5) return fail(reply, 401, '401000', 'Invalid timestamp');
-    const expected = createHmac('sha256', opts.clientSecret ?? 'mock-secret')
+    stats.accessToken++;
+    const expected = createHmac('sha256', oauth?.clientSecret ?? opts.clientSecret ?? 'mock-secret')
       .update(`clientId=${parsed.data.clientId}&code=${parsed.data.code}`)
       .digest('base64');
     const a = Buffer.from(sig);
     const b = Buffer.from(expected);
     if (a.length !== b.length || !timingSafeEqual(a, b)) return fail(reply, 401, '401000', 'Invalid signature');
+    if (oauth) {
+      if (!validCodes.delete(parsed.data.code) || parsed.data.clientId !== oauth.clientId) {
+        return fail(reply, 401, '401000', 'Invalid authorization code');
+      }
+      mockState.refreshToken = `rt-${randomUUID()}`;
+      return ok({ ...issueAccess(), refreshToken: mockState.refreshToken, timestamp: Math.floor(now() / 1000) });
+    }
     return ok({ accessToken: opts.accessToken, refreshToken: randomUUID(), expiresIn: 86400, timestamp: Math.floor(now() / 1000) });
   });
 
   // ---- everything else needs x-access-token -------------------------------------
   app.addHook('preHandler', async (req, reply) => {
     if (req.url.startsWith('/open-api/v3/oauth') || req.url === '/health') return;
+    if (oauth) {
+      const token = req.headers['x-access-token'];
+      if (!issued || token !== issued.access || now() >= issued.expiresAt) {
+        return fail(reply, 401, '401003', 'Access token is invalid or expired');
+      }
+      return;
+    }
     if (req.headers['x-access-token'] !== opts.accessToken) {
       return fail(reply, 401, '401000', 'Invalid access token');
     }

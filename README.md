@@ -323,3 +323,8 @@ the schema; and Docker builds of all three images.
 3. Ledger for wallet balances (double-entry, bigint), reconciliation against Interlace.
 4. Cardholders and card issuing (requires KYB `PASSED`).
 5. Idempotency record TTL job, key rotation, per-key rate limits, request-id propagation to Interlace.
+
+## Interlace tokens and webhooks
+
+- **Tokens.** Interlace invalidates every previous access token whenever any process refreshes, so the API and the worker share one token row (`interlace_tokens`, encrypted) and refresh under a Postgres advisory lock. Set `INTERLACE_CLIENT_ID` + `INTERLACE_CLIENT_SECRET` to enable it; `INTERLACE_ACCESS_TOKEN` remains a static shortcut for the mock. A `401003` response triggers one re-read/refresh and one retry.
+- **Webhooks.** `POST /webhooks/interlace` verifies `Signature` (Base64 HMAC-SHA256 of the `resource` string with `INTERLACE_WEBHOOK_SECRET`), stores the event in `webhook_events` (deduplicated, encrypted) and only then answers 200. Without a configured secret it answers 503 instead of accepting unauthenticated events. Processing from the inbox is the next step (see `tasks.md`, 1.3).

@@ -41,10 +41,12 @@ Interlace information comes from [Distributor API Integration](https://developer
 ## Stage 1 — Sub-merchant (Gateway) and webhooks
 
 ### 1.1 Interlace token
-- [ ] Store the access/refresh token in the DB (`interlace_tokens` table)
-- [ ] Race-free refresh: one process refreshes, the rest wait for the result
-- [ ] On error `401003`, drop the cache, re-read the token from the DB and retry the request **once** (do not retry multipart requests)
-- [ ] Tests: parallel requests with an expired token → a single refresh
+- [x] Store the access/refresh token in the DB (`interlace_tokens`, both tokens encrypted at rest)
+- [x] Race-free refresh: in-process single-flight + cross-process Postgres advisory lock (`DbTokenStore.withLock`); a token refreshed by another process is reused
+- [x] On error `401003`, drop the cache, re-read the token and retry the request **once** (`InterlaceClient` + `TokenManager.onRejected`)
+- [x] Refresh refused (4xx) → full re-authorization; network errors are rethrown, never turned into re-auth
+- [x] Tests: parallel requests with an expired token → a single refresh (mock in `oauth` mode that invalidates old tokens, as Interlace does), two managers over one DB store → one refresh
+- ⚠️ Unverified against the real API: paths `/open-api/v3/oauth/*` (ToonPay uses `/v3/...`), whether `access-token` needs the signed headers, refresh-token invalidation semantics
 
 ### 1.2 Sub-merchant registration through Interlace
 - [ ] Sub-merchant state `REGISTERING → REGISTERED → ACTIVE` (column + migration)
@@ -56,15 +58,18 @@ Interlace information comes from [Distributor API Integration](https://developer
 - ⚠️ Exact `registeraccount` fields and HTTP method
 
 ### 1.3 Interlace webhooks
-- [ ] `POST /webhooks/interlace` endpoint using the **raw request body**
-- [ ] Signature check: HMAC-SHA256 over the `resource` string, keyed with the client secret, `Signature` header (base64), constant-time comparison
-- [ ] Respond 401 on an invalid signature, 400 on a malformed payload, ignore non-v3 events
-- [ ] Route by `eventType` (`KYC.UPDATED`, `CARDHOLDER.*`, `CARD.CREATED`, `CARD_TRANSACTION.*`, `BLOCKCHAIN_TRANSFER.UPDATE`)
-- [ ] **Inbox pattern**: verify signature → persist the raw event in Postgres (`webhook_events`, not Redis) → respond 200 → process asynchronously; a handler crash never loses an event
-- [ ] Event deduplication (unique `(source, event id)`)
-- [ ] Alert on rejected webhooks at most once per window (10 min), the rest as a summary
+- [x] `POST /webhooks/interlace` (public, fails closed: 503 when no secret is configured)
+- [x] Signature check: HMAC-SHA256 over the `resource` string, base64, `Signature` header, constant-time, every configured secret is evaluated (rotation via `INTERLACE_WEBHOOK_SECRETS_PREVIOUS`)
+- [x] 401 on missing/invalid signature or unparsable body (an unauthenticated sender learns nothing else), non-v3 events acknowledged and ignored
+- [x] **Inbox pattern**: verify → persist in Postgres (`webhook_events`, resource encrypted) → respond 200
+- [x] Event deduplication (unique `(source, event_id)`; content hash when the event has no id)
+- [x] Failed signatures: per-IP lockout (429) and one ALERT log per 5-minute window after 5 rejections
+- [x] Tests: valid, tampered, missing, rotation, non-v3, duplicate, no id, unconfigured, lockout, stored encrypted
+- [ ] Inbox processor (worker): read `received` events, route by `eventType` (`KYC.UPDATED`, `CARDHOLDER.*`, `CARD.CREATED`, `CARD_TRANSACTION.*`, `BLOCKCHAIN_TRANSFER.UPDATE`), mark `processed`/`failed`, retry with attempts
+- [ ] Event ordering: ignore a stale status event (compare against the entity's current state)
 - [ ] The mock sends signed webhooks (for e2e)
-- [ ] Tests: signature, duplicate, unknown type, event ordering
+- [ ] Alert delivery to a real channel (currently only a log line)
+- ⚠️ Unverified: `resource` arrives as a JSON string (we verify over exactly that string), the secret is the client secret, the event id field name
 
 ---
 

@@ -6,3 +6,5 @@ export * from './kyb/repository';
 export * from './queues';
 export * from './crypto/field-cipher';
 export * from './security/insecure';
+export * from './interlace/token-store';
+export * from './interlace/webhook-inbox';

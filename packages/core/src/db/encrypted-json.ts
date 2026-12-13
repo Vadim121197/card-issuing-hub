@@ -18,3 +18,11 @@ export const encryptedJson = (column: string) =>
         ? (value as never)
         : (JSON.parse(getFieldCipher().decrypt(value, column)) as unknown),
   })(column);
+
+/** A plain string stored encrypted in a `text` column (tokens, secrets). Same AAD rule as above. */
+export const encryptedText = (column: string) =>
+  customType<{ data: string; driverData: string }>({
+    dataType: () => 'text',
+    toDriver: (value) => getFieldCipher().encrypt(value, column),
+    fromDriver: (value) => getFieldCipher().decrypt(value, column),
+  })(column);

@@ -15,6 +15,13 @@
       "when": 1797187551245,
       "tag": "0001_solid_electro",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797188052212,
+      "tag": "0002_curly_daimon_hellstrom",
+      "breakpoints": true
     }
   ]
 }

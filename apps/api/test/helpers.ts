@@ -15,6 +15,7 @@ export function makeConfig(p: { databaseUrl: string; interlaceUrl: string }, ove
     DATA_ENCRYPTION_KEYS_PREVIOUS: [],
     INTERLACE_BASE_URL: p.interlaceUrl,
     INTERLACE_ACCESS_TOKEN: 'tok',
+    INTERLACE_WEBHOOK_SECRETS_PREVIOUS: [],
     RUN_MIGRATIONS: false,
     MIGRATIONS_DIR: '',
     CORS_ORIGINS: [],

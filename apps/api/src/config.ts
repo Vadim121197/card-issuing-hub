@@ -27,7 +27,18 @@ export const configSchema = z
       .transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean)),
 
     INTERLACE_BASE_URL: z.string().default('http://localhost:4010'),
-    INTERLACE_ACCESS_TOKEN: z.string().min(1),
+    /** Static token: sandbox shortcut / mock. Not needed when client credentials are set. */
+    INTERLACE_ACCESS_TOKEN: z.string().min(1).optional(),
+    /** Real credentials: the hub authorizes, refreshes and shares tokens itself. */
+    INTERLACE_CLIENT_ID: z.string().min(1).optional(),
+    INTERLACE_CLIENT_SECRET: z.string().min(1).optional(),
+    /** Secret that signs webhooks (Interlace uses the client secret). Unset => webhooks answer 503. */
+    INTERLACE_WEBHOOK_SECRET: z.string().min(1).optional(),
+    /** Older webhook secrets still accepted during a rotation. */
+    INTERLACE_WEBHOOK_SECRETS_PREVIOUS: z
+      .string()
+      .default('')
+      .transform((v) => v.split(',').map((s) => s.trim()).filter(Boolean)),
 
     RUN_MIGRATIONS: flag('false'),
     MIGRATIONS_DIR: z.string().default('./drizzle'),
@@ -52,12 +63,21 @@ export const configSchema = z
     ALLOW_INSECURE_DEV_SECRETS: flag('false'),
   })
   .superRefine((c, ctx) => {
+    if (!c.INTERLACE_ACCESS_TOKEN && !(c.INTERLACE_CLIENT_ID && c.INTERLACE_CLIENT_SECRET)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['INTERLACE_CLIENT_ID'],
+        message: 'set INTERLACE_CLIENT_ID + INTERLACE_CLIENT_SECRET, or INTERLACE_ACCESS_TOKEN',
+      });
+    }
     if (c.NODE_ENV !== 'production' || c.ALLOW_INSECURE_DEV_SECRETS) return;
 
     for (const name of findInsecureValues({
       JWT_SECRET: c.JWT_SECRET,
       DATA_ENCRYPTION_KEY: c.DATA_ENCRYPTION_KEY,
-      INTERLACE_ACCESS_TOKEN: c.INTERLACE_ACCESS_TOKEN,
+      INTERLACE_ACCESS_TOKEN: c.INTERLACE_ACCESS_TOKEN ?? '',
+      INTERLACE_CLIENT_SECRET: c.INTERLACE_CLIENT_SECRET ?? '',
+      INTERLACE_WEBHOOK_SECRET: c.INTERLACE_WEBHOOK_SECRET ?? '',
     })) {
       ctx.addIssue({
         code: 'custom',

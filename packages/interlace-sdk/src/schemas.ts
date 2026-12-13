@@ -114,3 +114,13 @@ export const accessTokenSchema = z.object({
   timestamp: z.number().optional(),
 });
 export type AccessToken = z.infer<typeof accessTokenSchema>;
+
+export const authCodeSchema = z.object({ code: z.string(), timestamp: z.number().optional() });
+
+/** Refresh answers with a new access token only; the refresh token stays the same. */
+export const refreshedTokenSchema = z.object({
+  accessToken: z.string(),
+  expiresIn: z.number(),
+  timestamp: z.number().optional(),
+});
+export type RefreshedToken = z.infer<typeof refreshedTokenSchema>;

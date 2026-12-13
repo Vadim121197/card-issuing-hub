@@ -2,9 +2,13 @@ import { createHmac } from 'node:crypto';
 import type { z } from 'zod';
 import { InterlaceApiError, InterlaceNetworkError, InterlaceProtocolError } from './errors';
 import { CURRENCY_DECIMALS, parseDecimalToMinor, type CurrencyCode } from './money';
+import type { TokenManager } from './tokens';
 import {
   SUCCESS_CODE,
   accessTokenSchema,
+  authCodeSchema,
+  refreshedTokenSchema,
+  type RefreshedToken,
   envelopeSchema,
   kybResultSchema,
   walletWireSchema,
@@ -16,13 +20,24 @@ import {
   type WalletWire,
 } from './schemas';
 
-export interface InterlaceClientOptions {
+/** Error code Interlace uses for an access token that is no longer valid. */
+export const TOKEN_EXPIRED_CODE = '401003';
+
+interface ClientBase {
   baseUrl: string;
-  /** Static API key or a provider (use the provider to plug in token refresh). */
-  accessToken: string | (() => string | Promise<string>);
   fetch?: typeof fetch;
   timeoutMs?: number;
 }
+
+/**
+ * Authentication is either a static token / provider (dev, mock) or a TokenManager, which
+ * refreshes tokens and lets the client retry once when Interlace answers 401003.
+ */
+export type InterlaceClientOptions = ClientBase &
+  (
+    | { accessToken: string | (() => string | Promise<string>); tokens?: undefined }
+    | { tokens: TokenManager; accessToken?: undefined }
+  );
 
 export interface RequestOptions {
   idempotencyKey?: string;
@@ -116,10 +131,35 @@ export class InterlaceClient {
     path: string,
     o: { body?: unknown; schema: S; idempotencyKey?: string; signal?: AbortSignal },
   ): Promise<z.infer<S>> {
-    const token =
-      typeof this.options.accessToken === 'function'
-        ? await this.options.accessToken()
-        : this.options.accessToken;
+    const { tokens } = this.options;
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.currentToken();
+      try {
+        return await this.send(method, path, token, o);
+      } catch (err) {
+        // 401003 means the token was rejected before the request was processed, so retrying
+        // (once, with a freshly obtained token) cannot duplicate any effect.
+        if (tokens && attempt === 0 && err instanceof InterlaceApiError && err.code === TOKEN_EXPIRED_CODE) {
+          await tokens.onRejected(token);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  private async currentToken(): Promise<string> {
+    const { tokens, accessToken } = this.options;
+    if (tokens) return tokens.getAccessToken();
+    return typeof accessToken === 'function' ? accessToken() : accessToken;
+  }
+
+  private async send<S extends z.ZodType>(
+    method: 'GET' | 'POST',
+    path: string,
+    token: string,
+    o: { body?: unknown; schema: S; idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<z.infer<S>> {
     const headers: Record<string, string> = { 'x-access-token': token, accept: 'application/json' };
     if (o.body !== undefined) headers['content-type'] = 'application/json';
     if (o.idempotencyKey) headers['idempotency-key'] = o.idempotencyKey;
@@ -209,4 +249,55 @@ export async function requestAccessToken(p: {
     throw new InterlaceNetworkError(`POST ${path} failed: ${String(cause)}`, { cause });
   }
   return parseEnvelope(res.status, text, accessTokenSchema);
+}
+
+// ---- public OAuth calls (no access token) ---------------------------------------------------
+
+interface PublicCall {
+  baseUrl: string;
+  fetch?: typeof fetch;
+}
+
+async function publicCall<S extends z.ZodType>(
+  p: PublicCall,
+  method: 'GET' | 'POST',
+  path: string,
+  schema: S,
+  body?: unknown,
+): Promise<z.infer<S>> {
+  let res: Response;
+  let text: string;
+  try {
+    res = await (p.fetch ?? fetch)(`${p.baseUrl.replace(/\/+$/, '')}${path}`, {
+      method,
+      headers: body === undefined ? { accept: 'application/json' } : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    text = await res.text();
+  } catch (cause) {
+    throw new InterlaceNetworkError(`${method} ${path} failed: ${String(cause)}`, { cause });
+  }
+  return parseEnvelope(res.status, text, schema);
+}
+
+/** GET /open-api/v3/oauth/authorize?clientId=...  ->  one-time authorisation code. */
+export async function requestAuthCode(p: PublicCall & { clientId: string }): Promise<string> {
+  const r = await publicCall(
+    p,
+    'GET',
+    `/open-api/v3/oauth/authorize?clientId=${encodeURIComponent(p.clientId)}`,
+    authCodeSchema,
+  );
+  return r.code;
+}
+
+/** POST /open-api/v3/oauth/refresh-token. Note: invalidates every previously issued access token. */
+export async function requestRefreshedToken(
+  p: PublicCall & { clientId: string; refreshToken: string },
+): Promise<RefreshedToken> {
+  return publicCall(p, 'POST', '/open-api/v3/oauth/refresh-token', refreshedTokenSchema, {
+    clientId: p.clientId,
+    refreshToken: p.refreshToken,
+  });
 }
