@@ -1,0 +1,26 @@
+{
+  "name": "@hub/worker",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "tsup",
+    "start": "node dist/main.cjs",
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "bullmq": "^6.7.14",
+    "drizzle-orm": "^0.45.4",
+    "ioredis": "^6.1.1",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@hub/core": "workspace:*",
+    "@hub/interlace-mock": "workspace:*",
+    "@hub/interlace-sdk": "workspace:*",
+    "fastify": "^5.12.9"
+  }
+}

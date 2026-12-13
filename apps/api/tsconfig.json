@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "experimentalDecorators": true },
+  "include": ["src", "test", "*.config.ts"]
+}

@@ -1,0 +1,60 @@
+name: card-issuing-hub
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://hub:hub@postgres:5432/hub
+  REDIS_URL: redis://redis:6379
+  INTERLACE_BASE_URL: http://interlace-mock:4010
+  INTERLACE_ACCESS_TOKEN: mock-access-token
+  LOG_LEVEL: info
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: hub, POSTGRES_PASSWORD: hub, POSTGRES_DB: hub }
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub -d hub"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  interlace-mock:
+    build: { context: ., args: { APP: interlace-mock } }
+    environment: { PORT: "4010", MOCK_ACCESS_TOKEN: mock-access-token, MOCK_KYB_DELAY_MS: "3000" }
+    ports: ["4010:4010"]
+
+  api:
+    build: { context: ., args: { APP: api } }
+    environment:
+      <<: *app-env
+      PORT: "3000"
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-dev-only-secret-dev-only}
+      RUN_MIGRATIONS: "true"
+      MIGRATIONS_DIR: ./drizzle
+    ports: ["3000:3000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      interlace-mock: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      retries: 20
+
+  worker:
+    build: { context: ., args: { APP: worker } }
+    environment: *app-env
+    depends_on:
+      api: { condition: service_healthy } # api applies migrations first
+      redis: { condition: service_healthy }
+
+volumes:
+  pgdata:
