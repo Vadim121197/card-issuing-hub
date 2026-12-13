@@ -14,7 +14,8 @@ import { SignJWT, jwtVerify } from 'jose';
 import { z } from 'zod';
 import { schema, type Database } from '@hub/core';
 import { AppError } from '../common/errors';
-import { CONFIG, DB } from '../tokens';
+import { CONFIG, DB, RATE_LIMITER } from '../tokens';
+import { clientIp, tooManyRequests, type RateLimiter } from '../security/rate-limit';
 import type { AppConfig } from '../config';
 import { ROLES, hasPermission, type Permission, type Principal } from './rbac';
 
@@ -60,7 +61,51 @@ export class AuthService {
   constructor(
     @Inject(DB) private readonly db: Database,
     @Inject(CONFIG) private readonly config: AppConfig,
+    @Inject(RATE_LIMITER) private readonly limiter: RateLimiter,
   ) {}
+
+  private static readonly FAIL_WINDOW_MS = 15 * 60_000;
+
+  /**
+   * Authenticates and throttles. Failed attempts are counted per client IP and, for API keys,
+   * per key prefix (which also stops a distributed guess against one key). Once a bucket is
+   * full the request is refused with 429 without touching the database. A successful request
+   * is additionally held to a per-principal budget.
+   */
+  async authenticate(req: AuthedRequest): Promise<Principal> {
+    const apiKey = req.header('x-api-key');
+    const bearer = /^Bearer (.+)$/i.exec(req.header('authorization') ?? '')?.[1];
+    if (!apiKey && !bearer) throw new AppError(401, 'UNAUTHORIZED', 'Missing credentials');
+
+    const enabled = this.config.RATE_LIMIT_ENABLED;
+    const ipKey = `authfail:ip:${clientIp(req)}`;
+    const prefix = apiKey ? KEY_RE.exec(apiKey)?.[1] : undefined;
+    const prefixKey = prefix ? `authfail:key:${prefix}` : undefined;
+
+    if (enabled) {
+      for (const k of [ipKey, prefixKey]) {
+        if (!k) continue;
+        const { count, resetInMs } = await this.limiter.peek(k);
+        if (count >= this.config.AUTH_FAIL_PER_15MIN) throw tooManyRequests(resetInMs);
+      }
+    }
+
+    let principal: Principal;
+    try {
+      principal = apiKey ? await this.verifyApiKey(apiKey) : await this.verifyJwt(bearer!);
+    } catch (err) {
+      if (enabled && err instanceof AppError && err.status === 401) {
+        for (const k of [ipKey, prefixKey]) if (k) await this.limiter.hit(k, AuthService.FAIL_WINDOW_MS);
+      }
+      throw err;
+    }
+
+    if (enabled) {
+      const { count, resetInMs } = await this.limiter.hit(`principal:${principal.keyId}`, 60_000);
+      if (count > this.config.RATE_LIMIT_KEY_PER_MIN) throw tooManyRequests(resetInMs);
+    }
+    return principal;
+  }
 
   async verifyApiKey(raw: string): Promise<Principal> {
     const m = KEY_RE.exec(raw);
@@ -128,10 +173,7 @@ export class AuthGuard implements CanActivate {
     if (this.reflector.getAllAndOverride<boolean | undefined>(PUBLIC_KEY, targets)) return true;
 
     const req = ctx.switchToHttp().getRequest<AuthedRequest>();
-    const apiKey = req.header('x-api-key');
-    const bearer = /^Bearer (.+)$/i.exec(req.header('authorization') ?? '')?.[1];
-    if (!apiKey && !bearer) throw new AppError(401, 'UNAUTHORIZED', 'Missing credentials');
-    const principal = apiKey ? await this.auth.verifyApiKey(apiKey) : await this.auth.verifyJwt(bearer!);
+    const principal = await this.auth.authenticate(req);
     req.principal = principal;
 
     const required = this.reflector.getAllAndOverride<Permission[] | undefined>(PERMISSIONS_KEY, targets);

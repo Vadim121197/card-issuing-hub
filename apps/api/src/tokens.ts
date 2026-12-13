@@ -4,6 +4,7 @@ export const CONFIG = Symbol('CONFIG');
 export const DB = Symbol('DB');
 export const INTERLACE = Symbol('INTERLACE');
 export const KYB_QUEUE = Symbol('KYB_QUEUE');
+export const RATE_LIMITER = Symbol('RATE_LIMITER');
 
 /** What the API needs from Interlace (narrow, so tests can fake it). */
 export type InterlacePort = Pick<InterlaceClient, 'createWallet'>;

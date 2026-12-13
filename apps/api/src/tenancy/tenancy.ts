@@ -135,7 +135,7 @@ export class MerchantsController {
 
   @Post('merchants/:id/api-keys')
   @HttpCode(201)
-  @Idempotent()
+  @Idempotent({ redactResponse: true }) // the response holds the plaintext key: never persist it
   @RequirePermissions('apikey:manage')
   async createApiKey(
     @CurrentPrincipal() p: Principal,

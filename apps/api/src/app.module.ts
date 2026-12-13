@@ -24,7 +24,8 @@ import { IdempotencyInterceptor } from './idempotency/idempotency';
 import { KybController, KybService } from './kyb/kyb';
 import { buildOpenApiDocument } from './openapi';
 import { MerchantsController, MerchantsService } from './tenancy/tenancy';
-import { CONFIG, DB, INTERLACE, KYB_QUEUE, type InterlacePort, type KybQueuePort } from './tokens';
+import { CONFIG, DB, INTERLACE, KYB_QUEUE, RATE_LIMITER, type InterlacePort, type KybQueuePort } from './tokens';
+import { MemoryRateLimiter, RateLimitGuard } from './security/rate-limit';
 import { WalletsController, WalletsService } from './wallets/wallets';
 
 @Controller()
@@ -52,9 +53,9 @@ class SystemController {
   @Post('auth/token')
   @HttpCode(200)
   async token(@Req() req: AuthedRequest) {
-    const raw = req.header('x-api-key');
-    if (!raw) throw new AppError(401, 'UNAUTHORIZED', 'x-api-key header is required');
-    const principal = await this.auth.verifyApiKey(raw);
+    // Only an API key may mint a JWT; a JWT must not be able to renew itself forever.
+    if (!req.header('x-api-key')) throw new AppError(401, 'UNAUTHORIZED', 'x-api-key header is required');
+    const principal = await this.auth.authenticate(req); // shares the failed-login lockout
     const { accessToken, expiresIn } = await this.auth.issueJwt(principal);
     return { accessToken, tokenType: 'Bearer', expiresIn };
   }
@@ -129,6 +130,9 @@ export class AppModule {
         KybService,
         WalletsService,
         IdempotencyInterceptor,
+        { provide: RATE_LIMITER, useFactory: () => new MemoryRateLimiter() },
+        // Guards run in this order: per-IP budget first, then authentication + RBAC.
+        { provide: APP_GUARD, useClass: RateLimitGuard },
         { provide: APP_GUARD, useClass: AuthGuard },
         { provide: APP_FILTER, useClass: AllExceptionsFilter },
       ],

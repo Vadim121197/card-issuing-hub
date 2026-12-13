@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { INestApplication } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -12,6 +12,7 @@ import { createApp } from '../src/app';
 import { generateApiKey } from '../src/auth/auth';
 import type { Role } from '../src/auth/rbac';
 import type { InterlacePort } from '../src/tokens';
+import { makeConfig } from './helpers';
 
 let testDb: TestDatabase;
 let mock: FastifyInstance;
@@ -103,18 +104,7 @@ beforeAll(async () => {
     },
   };
   app = await createApp(
-    {
-      PORT: 0,
-      LOG_LEVEL: 'silent',
-      DATABASE_URL: testDb.url,
-      REDIS_URL: 'redis://unused',
-      JWT_SECRET: 'x'.repeat(40),
-      JWT_TTL_SECONDS: 900,
-      INTERLACE_BASE_URL: baseUrl,
-      INTERLACE_ACCESS_TOKEN: 'tok',
-      RUN_MIGRATIONS: false,
-      MIGRATIONS_DIR: '',
-    },
+    makeConfig({ databaseUrl: testDb.url, interlaceUrl: baseUrl }),
     { interlace, kybQueue: { enqueueSync: async (id) => void enqueued.push(id) } },
   );
   await app.init();
@@ -232,6 +222,26 @@ describe('Idempotency-Key', () => {
     await post('/master-merchants', adminKey, { name: 'fixed' }, badKey).expect(201); // retry after fixing
   });
 
+  it('never persists a one-time API key in the idempotency table', async () => {
+    const { adminKey, distributorId } = await seedDistributor('Idem Dist Secret');
+    const master = await createMaster(adminKey);
+    const key = idem();
+    const created = await post(`/merchants/${master.id}/api-keys`, adminKey, { name: 'k', role: 'viewer' }, key).expect(201);
+    expect(created.body.apiKey).toMatch(/^chk_/);
+
+    // the plaintext secret is nowhere in the stored idempotency record
+    const rows = await testDb.db
+      .select()
+      .from(schema.idempotencyKeys)
+      .where(eq(schema.idempotencyKeys.distributorId, distributorId));
+    expect(JSON.stringify(rows)).not.toContain(created.body.apiKey);
+
+    // a replay does not re-issue the secret
+    const replay = await post(`/merchants/${master.id}/api-keys`, adminKey, { name: 'k', role: 'viewer' }, key).expect(409);
+    expect(replay.body.error.code).toBe('IDEMPOTENT_RESPONSE_UNAVAILABLE');
+    expect(JSON.stringify(replay.body)).not.toContain(created.body.apiKey);
+  });
+
   it('serialises concurrent requests with the same key', async () => {
     const { adminKey, distributorId } = await seedDistributor('Idem Dist 4');
     const key = idem();
@@ -266,6 +276,40 @@ describe('KYB onboarding', () => {
 
     const events = await testDb.db.select().from(schema.kybEvents).where(eq(schema.kybEvents.caseId, submitted.body.id));
     expect(events.map((e) => `${e.fromStatus}>${e.toStatus}`)).toEqual(['DRAFT>SUBMITTED']);
+  });
+
+  it('keeps company/UBO details encrypted at rest and out of the idempotency table', async () => {
+    const { adminKey, distributorId } = await seedDistributor('PII Dist');
+    const master = await createMaster(adminKey);
+    const uniqueName = `Confidential Holdings ${randomUUID()}`;
+    const body = { company: company(uniqueName), ubo };
+    await http.put(`/merchants/${master.id}/kyb`).set('x-api-key', adminKey).send(body).expect(200);
+
+    // the API still returns plaintext to an authorised caller (transparent decryption)
+    const read = await http.get(`/merchants/${master.id}/kyb`).set('x-api-key', adminKey).expect(200);
+    expect(read.body.company.companyName).toBe(uniqueName);
+    expect(read.body.ubo.uboIdNumber).toBe('X123');
+
+    // ...but the database holds only ciphertext
+    const raw = await testDb.db.execute(
+      sql`select company, ubo from kyb_cases where merchant_id = ${master.id}`,
+    );
+    const row = raw.rows[0] as { company: string; ubo: string };
+    expect(row.company.startsWith('enc:v1:')).toBe(true);
+    expect(row.ubo.startsWith('enc:v1:')).toBe(true);
+    expect(JSON.stringify(row)).not.toContain(uniqueName);
+    expect(JSON.stringify(row)).not.toContain('X123');
+
+    // an idempotent response must not carry PII, so nothing sensitive is persisted there either
+    const submit = await post(`/merchants/${master.id}/kyb/submit`, adminKey).expect(200);
+    expect(submit.body).not.toHaveProperty('company');
+    expect(submit.body).not.toHaveProperty('ubo');
+    const stored = await testDb.db
+      .select()
+      .from(schema.idempotencyKeys)
+      .where(eq(schema.idempotencyKeys.distributorId, distributorId));
+    expect(JSON.stringify(stored)).not.toContain(uniqueName);
+    expect(JSON.stringify(stored)).not.toContain('X123');
   });
 
   it('can be reopened after a rejection and resubmitted', async () => {

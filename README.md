@@ -213,6 +213,7 @@ Scope is `(distributor, key)`; the request fingerprint is `SHA-256(method, path,
 | Same key, different request | `422 IDEMPOTENCY_KEY_REUSED` |
 | Same key while the first is still running | `409 IDEMPOTENCY_IN_PROGRESS` (an abandoned lock is taken over after 60 s) |
 | First request failed | Nothing is stored; retrying with the same key runs it again |
+| Response carries a one-time secret (new API key) | The body is **never stored**; a replay answers `409 IDEMPOTENT_RESPONSE_UNAVAILABLE` |
 
 Idempotency is enforced by a unique constraint plus an atomic `INSERT … ON CONFLICT DO NOTHING`, so
 concurrent duplicates cannot both execute. `PUT /merchants/:id/kyb` is naturally idempotent and does not
@@ -283,15 +284,24 @@ pnpm test          # Vitest; integration tests start Postgres via Testcontainers
 |---|---|
 | `interlace-sdk` | decimal ⇄ bigint conversion, no silent rounding |
 | `interlace-mock` | SDK ⇄ mock contract: auth, KYB lifecycle, duplicate registration, wallet idempotency, token signing, network errors |
-| `core` | the exact set of legal KYB transitions |
+| `core` | the exact set of legal KYB transitions; field encryption (round trip, tamper, rotation); dev-secret detection |
 | `worker` (Postgres) | submit/poll/approve/reject, pending → resolved, idempotent repeats, retryable errors leave the case untouched, audit trail |
-| `api` (Postgres + mock) | authn, tenant isolation, RBAC and privilege escalation, idempotency (replay, mismatch, failure retry, concurrent race), KYB lifecycle, wallet creation incl. timeout-then-resume, bigint storage, error shape |
+| `api` (Postgres + mock) | authn, tenant isolation, RBAC and privilege escalation, idempotency (replay, mismatch, failure retry, concurrent race), KYB lifecycle, wallet creation incl. timeout-then-resume, bigint storage, error shape; PII encrypted at rest and absent from idempotency records, one-time key not persisted, rate limits and auth lockout, security headers/CORS/body limit, production config guard |
 
 `TEST_DATABASE_URL=postgres://…` makes the DB-backed suites use an existing disposable database instead
 of starting a container (the pool is capped at 1 connection in that mode).
 
 CI (`.github/workflows/ci.yml`): typecheck → build → test; a check that committed Drizzle migrations match
 the schema; and Docker builds of all three images.
+
+## Security notes
+
+- **PII at rest:** KYB `company` and `ubo` are AES-256-GCM encrypted per value (`packages/core/src/crypto`), with a key id in each ciphertext so keys can be rotated. Set `DATA_ENCRYPTION_KEY` (`openssl rand -base64 32`) for **both** the API and the worker; put retired keys in `DATA_ENCRYPTION_KEYS_PREVIOUS`.
+- **Responses stored for idempotency never contain PII or secrets:** KYB `submit`/`reopen` return a summary, and the endpoint that creates an API key is stored with its body redacted (a replay returns `409`).
+- **Throttling:** per-IP and per-principal budgets, plus lockout after repeated failed authentications (per IP and per API-key prefix). Limits are **per instance** today; use a shared store before running several replicas behind a load balancer (see `tasks.md`). Set `TRUST_PROXY` to the number of proxies in front of the API so the client IP is correct.
+- **HTTP:** `helmet` headers, CORS closed unless `CORS_ORIGINS` is set, 100 kB body limit.
+- **Production guard:** with `NODE_ENV=production` the API and worker refuse placeholder secrets and a localhost/mock Interlace URL. `docker-compose.yml` sets `ALLOW_INSECURE_DEV_SECRETS=true` because it is a local demo stack; never do that in a real deployment.
+- The audit log of what was checked, fixed and still open is in [tasks.md](tasks.md#security-audit-log).
 
 ## Design decisions and known limitations
 

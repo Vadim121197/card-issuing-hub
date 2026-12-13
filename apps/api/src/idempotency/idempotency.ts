@@ -5,9 +5,11 @@ import {
   Inject,
   Injectable,
   NestInterceptor,
+  SetMetadata,
   UseInterceptors,
   applyDecorators,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import type { Response } from 'express';
 import { and, eq, lt } from 'drizzle-orm';
 import { Observable, catchError, defer, from, of, switchMap, tap, throwError } from 'rxjs';
@@ -17,6 +19,12 @@ import { DB } from '../tokens';
 import type { AuthedRequest } from '../auth/auth';
 
 const HTTP_CODE_METADATA = '__httpCode__'; // Nest's metadata key for @HttpCode()
+const REDACT_METADATA = 'idempotency:redact-response';
+/** Stored instead of the body for endpoints whose response carries a one-time secret. */
+const REDACTED_MARKER = { redacted: true } as const;
+const isRedacted = (body: unknown): boolean =>
+  typeof body === 'object' && body !== null && (body as { redacted?: unknown }).redacted === true &&
+  Object.keys(body).length === 1;
 const DEFAULT_POST_STATUS = 201;
 const KEY_RE = /^[\x21-\x7e]{1,255}$/;
 /** An in_progress record older than this is considered abandoned (crashed process). */
@@ -32,11 +40,16 @@ type Decision =
  *  - same key + same request  -> the stored response is replayed (header Idempotent-Replayed: true);
  *  - same key + different request -> 422;
  *  - same key while the first request is still running -> 409;
- *  - failed requests are not stored, so the client can retry with the same key.
+ *  - failed requests are not stored, so the client can retry with the same key;
+ *  - endpoints that return a one-time secret (`@Idempotent({ redactResponse: true })`) never have
+ *    the response body persisted: a replay answers 409 instead of re-issuing the secret.
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
-  constructor(@Inject(DB) private readonly db: Database) {}
+  constructor(
+    @Inject(DB) private readonly db: Database,
+    @Inject(Reflector) private readonly reflector: Reflector,
+  ) {}
 
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<unknown> {
     const req = ctx.switchToHttp().getRequest<AuthedRequest>();
@@ -51,6 +64,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const requestHash = createHash('sha256')
       .update(JSON.stringify([req.method, req.path, principal.merchantId, req.body ?? null]))
       .digest('hex');
+    const redact = this.reflector.get<boolean | undefined>(REDACT_METADATA, ctx.getHandler()) === true;
     const successStatus =
       (Reflect.getMetadata(HTTP_CODE_METADATA, ctx.getHandler()) as number | undefined) ?? DEFAULT_POST_STATUS;
 
@@ -63,7 +77,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
         }
         return next.handle().pipe(
           switchMap((body) =>
-            from(this.complete(decision.id, successStatus, body ?? null)).pipe(switchMap(() => of(body))),
+            from(this.complete(decision.id, successStatus, redact ? REDACTED_MARKER : (body ?? null))).pipe(switchMap(() => of(body))),
           ),
           catchError((err: unknown) =>
             from(this.release(decision.id)).pipe(switchMap(() => throwError(() => err))),
@@ -92,6 +106,13 @@ export class IdempotencyInterceptor implements NestInterceptor {
         throw new AppError(422, 'IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used with a different request');
       }
       if (existing.state === 'completed') {
+        if (isRedacted(existing.responseBody)) {
+          throw new AppError(
+            409,
+            'IDEMPOTENT_RESPONSE_UNAVAILABLE',
+            'This request already succeeded, but its response contained a one-time secret that is not stored. Create a new one with a new Idempotency-Key.',
+          );
+        }
         return { kind: 'replay', status: existing.responseStatus ?? 200, body: existing.responseBody };
       }
       const [taken] = await this.db
@@ -125,9 +146,16 @@ export class IdempotencyInterceptor implements NestInterceptor {
   }
 }
 
-/** Put on every state-changing POST. */
-export const Idempotent = (): MethodDecorator & ClassDecorator =>
-  applyDecorators(UseInterceptors(IdempotencyInterceptor));
+/**
+ * Put on every state-changing POST.
+ * `redactResponse`: the response contains a secret shown once (e.g. a new API key), so it must
+ * never be written to the idempotency table.
+ */
+export const Idempotent = (opts: { redactResponse?: boolean } = {}): MethodDecorator & ClassDecorator =>
+  applyDecorators(
+    SetMetadata(REDACT_METADATA, opts.redactResponse === true),
+    UseInterceptors(IdempotencyInterceptor),
+  );
 
 /** The client's Idempotency-Key (already validated by the interceptor). */
 export const idempotencyKeyOf = (req: AuthedRequest): string => req.header('idempotency-key')!;

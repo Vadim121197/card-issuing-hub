@@ -13,6 +13,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { encryptedJson } from './encrypted-json';
 
 const id = () => uuid('id').primaryKey().default(sql`gen_random_uuid()`);
 const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull().defaultNow();
@@ -87,9 +88,12 @@ export const kybCases = pgTable(
       .notNull()
       .references(() => merchants.id),
     status: kybStatus('status').notNull().default('DRAFT'),
-    /** Validated against the SDK's company/UBO schemas before submission. */
-    company: jsonb('company'),
-    ubo: jsonb('ubo'),
+    /**
+     * Company and UBO details are PII. Both are stored AES-256-GCM encrypted (see
+     * encryptedJson) and validated against the SDK schemas before submission.
+     */
+    company: encryptedJson('company'),
+    ubo: encryptedJson('ubo'),
     interlaceProfileId: text('interlace_profile_id'),
     decisionReason: text('decision_reason'),
     submittedAt: timestamp('submitted_at', { withTimezone: true }),

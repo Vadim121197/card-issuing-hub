@@ -45,6 +45,19 @@ export const kybDto = (k: KybCase) => ({
   decidedAt: k.decidedAt?.toISOString() ?? null,
 });
 
+/**
+ * KYB state without company/UBO details. Used by the idempotent endpoints (submit, reopen):
+ * their responses are stored in the idempotency table, which must never hold PII.
+ */
+export const kybSummaryDto = (k: KybCase) => ({
+  id: k.id,
+  merchantId: k.merchantId,
+  status: k.status,
+  decisionReason: k.decisionReason,
+  submittedAt: k.submittedAt?.toISOString() ?? null,
+  decidedAt: k.decidedAt?.toISOString() ?? null,
+});
+
 export const walletDto = (w: Wallet, balances: Balance[]) => ({
   id: w.id,
   merchantId: w.merchantId,

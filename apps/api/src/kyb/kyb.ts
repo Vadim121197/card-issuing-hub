@@ -4,7 +4,7 @@ import { isEditable, schema, transitionKybCase, type Database } from '@hub/core'
 import { CurrentPrincipal, RequirePermissions } from '../auth/auth';
 import type { Principal } from '../auth/rbac';
 import { AppError, ZodPipe, notFound } from '../common/errors';
-import { kybDraftBody, kybDto, uuidSchema } from '../contracts';
+import { kybDraftBody, kybDto, kybSummaryDto, uuidSchema } from '../contracts';
 import { Idempotent } from '../idempotency/idempotency';
 import { MerchantsService } from '../tenancy/tenancy';
 import { DB, KYB_QUEUE, type KybQueuePort } from '../tokens';
@@ -101,7 +101,7 @@ export class KybController {
   @Idempotent()
   @RequirePermissions('kyb:submit')
   async submit(@CurrentPrincipal() p: Principal, @Param('id', new ZodPipe(uuidSchema)) id: string) {
-    return kybDto(await this.kyb.submit(p, id));
+    return kybSummaryDto(await this.kyb.submit(p, id)); // no PII: this response is stored for idempotency
   }
 
   @Post('reopen')
@@ -109,6 +109,6 @@ export class KybController {
   @Idempotent()
   @RequirePermissions('kyb:submit')
   async reopen(@CurrentPrincipal() p: Principal, @Param('id', new ZodPipe(uuidSchema)) id: string) {
-    return kybDto(await this.kyb.reopen(p, id));
+    return kybSummaryDto(await this.kyb.reopen(p, id));
   }
 }

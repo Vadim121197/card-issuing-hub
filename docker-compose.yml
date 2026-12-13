@@ -6,6 +6,10 @@ x-app-env: &app-env
   INTERLACE_BASE_URL: http://interlace-mock:4010
   INTERLACE_ACCESS_TOKEN: mock-access-token
   LOG_LEVEL: info
+  # Published development key: fine for local demos, rejected in a real production deployment.
+  DATA_ENCRYPTION_KEY: ZGV2LW9ubHktZGF0YS1rZXktZGV2LW9ubHkta2V5ISE=
+  # The images run with NODE_ENV=production; this demo stack uses dev placeholders on purpose.
+  ALLOW_INSECURE_DEV_SECRETS: "true"
 
 services:
   postgres:
